@@ -1,0 +1,136 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CLIENT_ID, CLIENT_ID_IDE, combosFor, exchangeToken, renewHint, type TraeCred } from "../src/tasks/trae";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+function makeCred(over: Partial<TraeCred> = {}): TraeCred {
+  return {
+    token: "old-token",
+    device_id: "3124144411302617",
+    user_id: "1",
+    refresh_token: "rt.old",
+    device_key_pem: "",
+    device_pub_pem: "",
+    machine_id: "m",
+    expires_ms: 0,
+    refresh_expires_ms: 0,
+    base: "old-token",
+    client_id: "",
+    platform_code: "",
+    kv_error: "",
+    ...over,
+  };
+}
+
+async function generateKeyPems(): Promise<[string, string]> {
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const pkcs8 = await crypto.subtle.exportKey("pkcs8", pair.privateKey);
+  const spki = await crypto.subtle.exportKey("spki", pair.publicKey);
+  const b64 = (buf: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+  const wrap = (body: string, head: string) => `-----BEGIN ${head}-----\n${body}\n-----END ${head}-----`;
+  return [wrap(b64(pkcs8), "PRIVATE KEY"), wrap(b64(spki), "PUBLIC KEY")];
+}
+
+const jsonRes = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+const okResult = {
+  ResponseMetadata: {},
+  Result: { Token: "new-token", RefreshToken: "rt.new", TokenExpireAt: "1799999999999", RefreshExpireAt: "1899999999999" },
+};
+const err10101 = { ResponseMetadata: { Error: { Code: "10101", Message: "无效参数：{__Message.field}" } } };
+
+describe("combosFor（ClientID × PlatformCode 组合链）", () => {
+  it("默认顺序：新 IDE → 旧 IDE → SOLO", () => {
+    expect(combosFor(makeCred())).toEqual([
+      [CLIENT_ID_IDE, "IDE_PC"],
+      [CLIENT_ID, "IDE_PC"],
+      [CLIENT_ID, "SOLO_PC"],
+    ]);
+  });
+
+  it("KV 记录了上次成功的组合时排到最前", () => {
+    const c = makeCred({ client_id: CLIENT_ID, platform_code: "SOLO_PC" });
+    const combos = combosFor(c);
+    expect(combos[0]).toEqual([CLIENT_ID, "SOLO_PC"]);
+    expect(combos).toHaveLength(3);
+    expect(new Set(combos.map((x) => x.join("|"))).size).toBe(3);
+  });
+
+  it("KV 记录的组合就是默认第一个时顺序不变", () => {
+    const c = makeCred({ client_id: CLIENT_ID_IDE, platform_code: "IDE_PC" });
+    expect(combosFor(c)[0]).toEqual([CLIENT_ID_IDE, "IDE_PC"]);
+  });
+});
+
+describe("renewHint（错误码人话提示）", () => {
+  it("10101 / 20403 / 20101 各有提示，其他为空", () => {
+    expect(renewHint("10101")).toContain("不匹配");
+    expect(renewHint("20403")).toContain("同一台机器");
+    expect(renewHint("20101")).toContain("轮换");
+    expect(renewHint("99999")).toBe("");
+    expect(renewHint("")).toBe("");
+  });
+});
+
+describe("exchangeToken（组合链回退）", () => {
+  it("第一组被 10101 拒后换下一组成功，并带回所用的 ClientID/PlatformCode", async () => {
+    const [priv, pub] = await generateKeyPems();
+    const c = makeCred({ device_key_pem: priv, device_pub_pem: pub });
+    const seen: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body));
+        seen.push(`${body.ClientID}|${body.DeviceInfo.PlatformCode}`);
+        return jsonRes(400, seen.length === 1 ? err10101 : okResult);
+      }),
+    );
+    const [ok, fields, err] = await exchangeToken(c, "1.107.1");
+    expect(ok).toBe(true);
+    expect(err).toBe("");
+    expect(fields.token).toBe("new-token");
+    expect(fields.refresh_token).toBe("rt.new");
+    expect(fields.client_id).toBe(CLIENT_ID);
+    expect(fields.platform_code).toBe("IDE_PC");
+    expect(seen).toEqual([`${CLIENT_ID_IDE}|IDE_PC`, `${CLIENT_ID}|IDE_PC`]);
+  });
+
+  it("非 10101/20403 错误不回退，直接失败", async () => {
+    const [priv, pub] = await generateKeyPems();
+    const c = makeCred({ device_key_pem: priv, device_pub_pem: pub });
+    const fetchMock = vi.fn(async () =>
+      jsonRes(400, { ResponseMetadata: { Error: { Code: "20405", Message: "Device proof required" } } }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const [ok, , err] = await exchangeToken(c, "1.107.1");
+    expect(ok).toBe(false);
+    expect(err).toContain("20405");
+    expect(err).not.toContain("不匹配");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("全部组合都被 10101 拒时失败并附人话提示", async () => {
+    const [priv, pub] = await generateKeyPems();
+    const c = makeCred({ device_key_pem: priv, device_pub_pem: pub });
+    const fetchMock = vi.fn(async () => jsonRes(400, err10101));
+    vi.stubGlobal("fetch", fetchMock);
+    const [ok, , err] = await exchangeToken(c, "1.107.1");
+    expect(ok).toBe(false);
+    expect(err).toContain("10101");
+    expect(err).toContain("重新登录");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("缺续期材料时直接失败，不发请求", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const [ok, , err] = await exchangeToken(makeCred(), "1.107.1");
+    expect(ok).toBe(false);
+    expect(err).toContain("缺少 refreshToken");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
