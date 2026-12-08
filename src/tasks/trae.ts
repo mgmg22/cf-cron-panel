@@ -203,9 +203,14 @@ function isAuthFailure(sc: number, d: any): boolean {
   return typeof code === "number" && (code === 401 || code === 403 || code === 1001);
 }
 
-async function queryPoints(token: string, deviceId: string): Promise<number | null> {
+export async function queryPoints(token: string, deviceId: string): Promise<number | null> {
   const [, sb] = await postJson(HOST + ENTITLEMENT_PATH, buildHeaders(token, deviceId), { require_usage: true });
   try {
+    // 新版（2026-12 实测）：顶层直接给 total_balance / usage_summary，无 data 包裹；
+    // total_balance = total_amount - consumed_amount（如 2400 - 642.82 = 1757.18）
+    const balance = sb?.total_balance ?? sb?.balance_summary?.[0]?.total_balance;
+    if (typeof balance === "number") return balance;
+    // 旧版：data.user_entitlement_pack_list 逐包 credits_limit - credits_amount
     const packs = (sb as any)?.data?.user_entitlement_pack_list;
     if (!Array.isArray(packs)) return null;
     let total = 0;

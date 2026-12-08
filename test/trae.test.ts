@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CLIENT_ID, CLIENT_ID_IDE, combosFor, exchangeToken, renewHint, type TraeCred } from "../src/tasks/trae";
+import { CLIENT_ID, CLIENT_ID_IDE, combosFor, exchangeToken, queryPoints, renewHint, type TraeCred } from "../src/tasks/trae";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -73,6 +73,46 @@ describe("renewHint（错误码人话提示）", () => {
     expect(renewHint("20101")).toContain("轮换");
     expect(renewHint("99999")).toBe("");
     expect(renewHint("")).toBe("");
+  });
+});
+
+describe("queryPoints（积分查询，2026-12 接口改为顶层 total_balance）", () => {
+  const newShape = {
+    // 2026-12-08 线上实测的完整字段（节选无关项）
+    balance_summary: [{ source: 1, total_balance: 1757.18 }],
+    is_credits_billing: true,
+    total_balance: 1757.18,
+    usage_summary: { consumed_amount: 642.82, consumption_ratio: 0.2678, total_amount: 2400 },
+    user_entitlement_pack_list: [{ display_desc: "免费", entitlement_base_info: { quota: { enable_solo_agent: true } } }],
+  };
+  const oldShape = {
+    data: {
+      user_entitlement_pack_list: [
+        { entitlement_base_info: { quota: { credits_limit: 1500 } }, usage: { credits_amount: 300 } },
+        { entitlement_base_info: { quota: { credits_limit: 500 } }, usage: { credits_amount: 500 } },
+        { entitlement_base_info: { quota: { credits_limit: 0 } }, usage: { credits_amount: 99 } },
+      ],
+    },
+  };
+
+  it("新版结构：直接读顶层 total_balance", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonRes(200, newShape)));
+    await expect(queryPoints("t", "d")).resolves.toBe(1757.18);
+  });
+
+  it("新版结构缺顶层 total_balance 时回退到 balance_summary[0]", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonRes(200, { balance_summary: [{ source: 1, total_balance: 42.5 }] })));
+    await expect(queryPoints("t", "d")).resolves.toBe(42.5);
+  });
+
+  it("旧版结构：逐包 credits_limit - credits_amount，limit 为 0 的包不计入", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonRes(200, oldShape)));
+    await expect(queryPoints("t", "d")).resolves.toBe(1200);
+  });
+
+  it("结构对不上返回 null，不抛异常", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonRes(200, { foo: "bar" })));
+    await expect(queryPoints("t", "d")).resolves.toBeNull();
   });
 });
 
